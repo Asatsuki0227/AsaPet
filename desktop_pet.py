@@ -28,6 +28,7 @@ if sys.platform == "win32":
     except Exception:
         pass
 import json
+import re
 import time
 import random
 import ctypes
@@ -53,7 +54,7 @@ from PySide6.QtNetwork import QHostAddress, QNetworkRequest, QNetworkAccessManag
 from pet_renderer import (make_renderer, ImageRenderer, PetRenderer,
                           LIVE2D_AVAILABLE)
 from character_dialog import CharacterDialog
-from updater import check_for_update, UpdateDialog
+from updater import request_update_check, parse_update_response, UpdateDialog
 from ai_chat import DirectAIClient, request_models, parse_models_response
 from persona_dialog import PersonaDialog
 from motion_editor_dialog import MotionEditorDialog
@@ -63,8 +64,9 @@ from app_drawer_dialog import AppDrawerDialog
 
 
 # --------------------------- 配置区 ---------------------------
-VERSION = "1.5.1"
+VERSION = "1.6.0"
 IMAGE_FILE = "1.png"
+OPEN_COMMAND = re.compile(r"^(?:请|帮我|麻烦|麻烦帮我)?(?:打开|启动|运行|开一下|开下)\s*(.+)$")
 DEFAULT_HEIGHT = 260        # 默认宠物高度（像素）
 MIN_HEIGHT = 120
 MAX_HEIGHT = 800
@@ -342,6 +344,7 @@ class PetWindow(QWidget):
         self._renderer.natural_size_changed.connect(
             self._on_renderer_natural_size_changed)
         self._renderer.tray_icon_changed.connect(self._refresh_tray_icon)
+        self._renderer.actions_ready.connect(self._refresh_ai_actions)
         self._apply_pet_size()
 
         # 定位到屏幕右下角
@@ -361,7 +364,6 @@ class PetWindow(QWidget):
         self._click_through_timer = QTimer(self)
         self._click_through_timer.setInterval(30)  # ~33fps 轮询光标位置
         self._click_through_timer.timeout.connect(self._check_click_through)
-        self._click_through_timer.start()
 
         # 滚轮缩放合并（见 wheelEvent）
         self._pending_zoom_height: Optional[int] = None
@@ -402,11 +404,13 @@ class PetWindow(QWidget):
         self._chat = self._make_chat_client()
         self._connect_chat_signals()
         self._chat.start()
+        QApplication.instance().aboutToQuit.connect(self._chat.stop)
         self._refresh_ai_actions()
 
         # 应用扫描与启动器
         self._app_launcher = AppLauncher.get_instance()
-        self._last_user_message = ""
+        self._update_manager = QNetworkAccessManager(self)
+        self._update_reply = None
 
         # 清理旧版本遗留的 .old 临时备份文件
         self._cleanup_old_files()
@@ -432,8 +436,6 @@ class PetWindow(QWidget):
             self._idle_look_around, # 左右张望
         ]
         self._idle_action_index = 0
-        if self._idle_enabled:
-            self._schedule_idle_check(IDLE_TRIGGER_MS)
 
         # ---------- 主动搭话 ----------
         # 定时发送主动搭话特殊提示，让 LLM 生成一句话
@@ -441,8 +443,6 @@ class PetWindow(QWidget):
         self._proactive_timer = QTimer(self)
         self._proactive_timer.setSingleShot(True)
         self._proactive_timer.timeout.connect(self._on_proactive_tick)
-        if self._proactive_enabled:
-            self._schedule_proactive()
 
         # ---------- 开机自启 ----------
         self._autostart_enabled = is_autostart_enabled()
@@ -460,21 +460,23 @@ class PetWindow(QWidget):
     def _make_renderer_from_config(self) -> PetRenderer:
         """按 config 的 pet_mode 创建 renderer。Live2D 失败时回退到图片。"""
         mode = self._config.get("pet_mode", "image")
-        img = self._config.get("image_path", "") or resource_path(IMAGE_FILE)
+        images = (self._config.get("image_path"), IMAGE_FILE, resource_path(IMAGE_FILE))
+        img = next((path for path in images if path and os.path.isfile(path)), "")
         l2d = self._config.get("live2d_model_path", "")
         try:
-            return make_renderer(mode, img, l2d, self)
+            return make_renderer(mode, img or resource_path("app.ico"), l2d, self)
         except Exception as e:
             print(f"[Renderer] failed to build {mode}: {e}")
-            if mode == "image":
-                raise
-            # Live2D 起不来 → 回落图片模式；延迟弹一个气泡告诉用户
             err = str(e)
             QTimer.singleShot(1500, lambda: self._show_bubble(
-                f"……Live2D 加载失败了：\n{err}\n先用图片模式吧。",
+                f"角色加载失败：{err}\n请右键选择「切换角色…」。",
                 duration_ms=6000))
-            fallback = img if img else resource_path(IMAGE_FILE)
-            return ImageRenderer(fallback, self)
+            if mode == "live2d" and img:
+                try:
+                    return ImageRenderer(img, self)
+                except RuntimeError:
+                    pass
+            return ImageRenderer(resource_path("app.ico"), self)
 
     # ---------- 对话客户端 ----------
     def _make_chat_client(self):
@@ -546,6 +548,27 @@ class PetWindow(QWidget):
     def _toggle_visible(self):
         self.setVisible(not self.isVisible())
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._click_through_timer.start()
+        self._schedule_idle_check(IDLE_TRIGGER_MS)
+        self._schedule_proactive()
+        if self._anim is not None and self._anim.state() == QPropertyAnimation.Paused:
+            self._anim.resume()
+        if self._phys_active:
+            self._phys_timer.start()
+
+    def hideEvent(self, event):
+        self._click_through_timer.stop()
+        self._idle_timer.stop()
+        self._proactive_timer.stop()
+        self._phys_timer.stop()
+        if self._anim is not None and self._anim.state() == QPropertyAnimation.Running:
+            self._anim.pause()
+        self._bubble.hide()
+        self._chat_input.hide()
+        super().hideEvent(event)
+
     # ---------- 点击穿透 ----------
     def _set_click_through(self, enable: bool):
         if sys.platform != "win32":
@@ -573,6 +596,7 @@ class PetWindow(QWidget):
         cursor_pos = QCursor.pos()
         local = self.mapFromGlobal(cursor_pos)
         if self.rect().contains(local):
+            self._renderer.prepare_hit_test()
             alpha = self._renderer.alpha_at(local)
             # 光标悬停在角色身上（不透明度 > 10） -> 关闭穿透，允许交互与拖动
             if alpha > 10:
@@ -746,6 +770,7 @@ class PetWindow(QWidget):
         menu.addSeparator()
 
         update_act = QAction(f"检查更新（当前 v{VERSION}）", self)
+        update_act.setEnabled(self._update_reply is None)
         update_act.triggered.connect(self._check_for_update)
         menu.addAction(update_act)
 
@@ -806,7 +831,21 @@ class PetWindow(QWidget):
 
     def _check_for_update(self):
         """右键菜单"检查更新"入口，所有弹窗始终在屏幕中心展示。"""
-        info = check_for_update(VERSION)
+        if self._update_reply is not None:
+            return
+        self._update_reply = request_update_check(self._update_manager)
+        self._update_reply.finished.connect(self._on_update_checked)
+        self._show_bubble("正在检查更新…")
+
+    def _on_update_checked(self):
+        reply = self._update_reply
+        self._update_reply = None
+        reply.deleteLater()
+        try:
+            info = parse_update_response(reply, VERSION)
+        except ValueError as error:
+            self._show_centered_info("检查更新失败", str(error))
+            return
         if info is None:
             self._show_centered_info("检查更新", f"当前已是最新版本 v{VERSION}")
             return
@@ -819,7 +858,7 @@ class PetWindow(QWidget):
         if not yes:
             return
         project_dir = os.path.dirname(os.path.abspath(__file__))
-        dl_url = info.get("download_url") or info.get("zip_url")
+        dl_url = info["download_url"]
         dlg = UpdateDialog(dl_url, project_dir, parent=None)
         if dlg.exec() == QDialog.Accepted and dlg.new_exe_path:
             self._show_centered_info("更新完成", "更新完成！即将自动重启进入新版本...")
@@ -878,6 +917,8 @@ class PetWindow(QWidget):
 
     def _show_bubble(self, text: str, duration_ms: int = None):
         """在气泡里显示指定文本；根据文字长度自动延长显示时间"""
+        if not self.isVisible():
+            return
         anchor = self.mapToGlobal(QPoint(self.width() // 2, 0))
         if duration_ms is None:
             # 每个字符 120ms，最少 2s，最多 12s
@@ -899,14 +940,13 @@ class PetWindow(QWidget):
     def _on_user_send(self, text: str):
         """用户在输入框按回车发送消息"""
         clean_user = text.strip()
-        self._last_user_message = clean_user
+        self._note_interaction()
 
         # 本地离线快速检查：若未配置 API，但用户明确输入了“打开/启动xxx”，依然支持直接本地唤起！
         if not self._chat.connected:
-            import re
-            m = re.match(r"^(请|帮我|麻烦|麻烦帮我)?(打开|启动|运行|开一下|开下)\s*(.+)$", clean_user)
-            if m:
-                kw = m.group(3).strip()
+            command = OPEN_COMMAND.match(clean_user)
+            if command:
+                kw = command.group(1).strip()
                 ok, app_name = self._app_launcher.find_and_launch(kw)
                 if ok:
                     self._show_bubble(f"……嗯，帮你把「{app_name}」打开了。")
@@ -919,7 +959,7 @@ class PetWindow(QWidget):
 
         self._chat.send_user_message(text)
 
-    def _on_bot_reply(self, text: str):
+    def _on_bot_reply(self, text: str, user_message: str):
         """对话后端回复到达，显示在气泡里并检测应用启动意图"""
         if not text:
             return
@@ -936,15 +976,12 @@ class PetWindow(QWidget):
         self._renderer.on_message(text, self, pick_body=True)
 
         # 4. 执行应用启动
+        if not user_message:
+            return
         if open_kw:
             self._handle_app_launch(open_kw)
-        elif self._last_user_message:
-            # 兜底：若 AI 未吐出 [open:...] 标签，但用户原话明确包含“打开/启动/开一下xxx”
-            import re
-            m = re.match(r"^(请|帮我|麻烦|麻烦帮我)?(打开|启动|运行|开一下|开下)\s*(.+)$", self._last_user_message)
-            if m:
-                kw = m.group(3).strip()
-                self._handle_app_launch(kw, show_fail_bubble=False)
+        elif command := OPEN_COMMAND.match(user_message.strip()):
+            self._handle_app_launch(command.group(1).strip(), show_fail_bubble=False)
 
     def _handle_app_launch(self, keyword: str, show_fail_bubble: bool = True):
         """在后台执行应用检索与启动"""
@@ -1050,6 +1087,7 @@ class PetWindow(QWidget):
             self._renderer.tray_icon_changed.disconnect(self._refresh_tray_icon)
         except (TypeError, RuntimeError):
             pass
+        self._renderer.actions_ready.disconnect(self._refresh_ai_actions)
         old_widget = self._renderer.widget()
         self._renderer.cleanup()
         if old_widget is not None:
@@ -1069,6 +1107,7 @@ class PetWindow(QWidget):
         self._renderer.natural_size_changed.connect(
             self._on_renderer_natural_size_changed)
         self._renderer.tray_icon_changed.connect(self._refresh_tray_icon)
+        self._renderer.actions_ready.connect(self._refresh_ai_actions)
         self._physics_enabled = (self._config.get("pet_mode", "image") == "image")
         self._apply_pet_size()
         self._renderer.widget().show()

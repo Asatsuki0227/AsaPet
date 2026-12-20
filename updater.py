@@ -12,11 +12,11 @@ import shutil
 import sys
 import tempfile
 import urllib.request
-import urllib.error
 import zipfile
 from typing import Optional
 
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import Qt, QThread, Signal, QUrl
+from PySide6.QtNetwork import QNetworkAccessManager, QNetworkRequest, QNetworkReply
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QLabel, QProgressBar,
     QPushButton, QMessageBox, QWidget,
@@ -41,35 +41,29 @@ def _parse_version(tag: str) -> tuple[int, ...]:
     return tuple(parts)
 
 
-def check_for_update(current_version: str) -> Optional[dict]:
-    """
-    检查 GitHub Releases，寻找最新预编译的 Windows Release 资产包。
-    返回 None（当前已是最新或无法访问）或 dict:
-    {
-        "version": "1.5.0",
-        "tag": "v1.5.0",
-        "notes": "更新日志说明...",
-        "download_url": "https://.../AsaPet-v1.5.0-Windows-x64.zip",
-        "asset_name": "AsaPet-v1.5.0-Windows-x64.zip"
-    }
-    """
-    try:
-        req = urllib.request.Request(
-            API_URL,
-            headers={
-                "Accept": "application/vnd.github.v3+json",
-                "User-Agent": "AsaPet-Updater"
-            }
-        )
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-    except Exception as e:
-        print(f"[Updater] check failed: {e}")
-        return None
+def request_update_check(manager: QNetworkAccessManager) -> QNetworkReply:
+    request = QNetworkRequest(QUrl(API_URL))
+    request.setRawHeader(b"Accept", b"application/vnd.github.v3+json")
+    request.setRawHeader(b"User-Agent", b"AsaPet-Updater")
+    request.setTransferTimeout(10000)
+    return manager.get(request)
 
-    tag = data.get("tag_name", "")
-    if not tag:
-        return None
+
+def parse_update_response(reply: QNetworkReply, current_version: str) -> Optional[dict]:
+    if reply.error() != QNetworkReply.NoError:
+        status = reply.attribute(QNetworkRequest.HttpStatusCodeAttribute)
+        raise ValueError(f"无法连接更新服务器（{status or ''} {reply.errorString()}）")
+    try:
+        data = json.loads(bytes(reply.readAll()).decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError("更新服务器返回的数据无法解析") from error
+    return parse_update_data(data, current_version)
+
+
+def parse_update_data(data: dict, current_version: str) -> Optional[dict]:
+    tag = data.get("tag_name") if isinstance(data, dict) else None
+    if not isinstance(tag, str) or not tag.lstrip("vV")[:1].isdigit():
+        raise ValueError("服务器没有返回有效的版本号。")
 
     remote_ver = _parse_version(tag)
     local_ver = _parse_version(current_version)
@@ -77,11 +71,15 @@ def check_for_update(current_version: str) -> Optional[dict]:
         return None
 
     # 从 release assets 中筛选编译好的 Windows 安装包或压缩包
-    assets = data.get("assets", [])
+    assets = data.get("assets")
+    if not isinstance(assets, list):
+        raise ValueError("服务器没有返回有效的发布文件列表。")
     download_url = ""
     asset_name = ""
 
     for asset in assets:
+        if not isinstance(asset, dict) or not isinstance(asset.get("name"), str):
+            continue
         name = asset.get("name", "")
         # 优先匹配 AsaPet*.zip 预编译包
         if name.endswith(".zip") and ("asapet" in name.lower() or "windows" in name.lower()):
@@ -93,13 +91,8 @@ def check_for_update(current_version: str) -> Optional[dict]:
             asset_name = name
             break
 
-    # 兜底：如果 Release 里没上传二进制包，回退到 zipball
     if not download_url:
-        download_url = data.get("zipball_url", "")
-        asset_name = f"{tag}-source.zip"
-
-    if not download_url:
-        return None
+        raise ValueError("发现新版本，但尚未发布 Windows 安装包，请稍后再试。")
 
     return {
         "version": tag.lstrip("vV"),

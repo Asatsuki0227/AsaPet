@@ -16,9 +16,10 @@ import os
 import re
 import sys
 import time
+from collections import deque
 from typing import Optional
 
-from PySide6.QtCore import QObject, QUrl, Signal
+from PySide6.QtCore import QObject, QTimer, QUrl, Signal
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkRequest, QNetworkReply
 
 # 每次发给 LLM 的历史记录最多保留轮数（一轮 = 一条 user + 一条 assistant）
@@ -29,6 +30,9 @@ MAX_PERSISTED_HISTORY = 60
 
 # 长期记忆最大保留条数
 MAX_FACTS_COUNT = 50
+CHAT_TIMEOUT_MS = 60000
+MEMORY_BATCH_SIZE = 3
+MEMORY_DELAY_MS = 30000
 
 # 没有 persona.json 或用户还没填时的兜底 system prompt
 DEFAULT_RAW_PROMPT = (
@@ -153,6 +157,7 @@ def save_chat_history(history: list[dict]):
 def request_models(manager: QNetworkAccessManager, base_url: str, api_key: str) -> QNetworkReply:
     url = QUrl(f"{base_url.strip().rstrip('/')}/models")
     req = QNetworkRequest(url)
+    req.setTransferTimeout(15000)
     if api_key:
         req.setRawHeader(b"Authorization", f"Bearer {api_key.strip()}".encode("utf-8"))
     return manager.get(req)
@@ -217,7 +222,7 @@ class DirectAIClient(QObject):
     """
     直连 OpenAI 兼容 Chat Completions 接口，集成上下文历史与长期记忆。
     """
-    reply_received = Signal(str)
+    reply_received = Signal(str, str)
     error_occurred = Signal(str)
     motion_requested = Signal(str)
     memory_updated = Signal()
@@ -230,6 +235,14 @@ class DirectAIClient(QObject):
         self._persona = load_persona()
         self._memory = load_memory()
         self._pending_replies: list[QNetworkReply] = []
+        self._queue: deque[tuple[str, bool]] = deque()
+        self._active_chat: Optional[QNetworkReply] = None
+        self._memory_batch: list[str] = []
+        self._memory_timer = QTimer(self)
+        self._memory_timer.setSingleShot(True)
+        self._memory_timer.timeout.connect(self._extract_memory)
+        self._memory_generation = 0
+        self._motion_reply: Optional[QNetworkReply] = None
         self._available_actions: list[str] = []
 
         # 若记忆中尚未设置称呼，则同步配置中的 nickname
@@ -247,9 +260,25 @@ class DirectAIClient(QObject):
         pass
 
     def stop(self):
-        pass
+        self._queue.clear()
+        self._active_chat = None
+        self._motion_reply = None
+        self._reset_memory_batch()
+        for reply in self._pending_replies.copy():
+            reply.abort()
+
+    def _reset_memory_batch(self):
+        self._memory_generation += 1
+        self._memory_timer.stop()
+        self._memory_batch.clear()
 
     def update_config(self, config: dict):
+        keys = ("api_base_url", "api_key", "api_model", "motion_api_base_url",
+                "motion_api_key", "motion_api_model")
+        if any(config.get(key) != self._config.get(key) for key in keys):
+            self.stop()
+        elif not config.get("auto_memory", True):
+            self._reset_memory_batch()
         self._config = config
         self._persona = load_persona()
         self._memory = load_memory()
@@ -262,6 +291,7 @@ class DirectAIClient(QObject):
         self._persona = load_persona()
 
     def reload_memory(self):
+        self._reset_memory_batch()
         self._memory = load_memory()
         self.memory_updated.emit()
 
@@ -273,11 +303,13 @@ class DirectAIClient(QObject):
 
     def clear_history(self):
         """清空最近对话上下文。"""
+        self.stop()
         self._history.clear()
         save_chat_history([])
 
     def clear_memory(self):
         """清空所有长期事实记忆。"""
+        self._reset_memory_batch()
         self._memory = {
             "user_nickname": self._config.get("nickname", ""),
             "facts": [],
@@ -287,6 +319,7 @@ class DirectAIClient(QObject):
         self.memory_updated.emit()
 
     def set_available_actions(self, names: list[str]):
+        self._motion_reply = None
         self._available_actions = list(names)
 
     def send_user_message(self, text: str) -> bool:
@@ -294,24 +327,33 @@ class DirectAIClient(QObject):
             return False
         # 如果是系统主动搭话提示词，不作为真实用户发言计入记忆提取与用户显示
         is_sys_prompt = text.startswith("[系统提示]")
-        self._dispatch(text, record_as_user=not is_sys_prompt)
-        return True
+        return self._enqueue(text, record_as_user=not is_sys_prompt)
 
     def send_poke_event(self) -> bool:
         if not self.connected:
             return False
-        self._dispatch("[系统提示]对方戳了戳你，请做出一个简短、符合人设的反应。", record_as_user=False)
+        return self._enqueue("[系统提示]对方戳了戳你，请做出一个简短、符合人设的反应。", record_as_user=False)
+
+    def _enqueue(self, text: str, record_as_user: bool) -> bool:
+        if not record_as_user and self._active_chat is not None:
+            return False
+        self._queue.append((text, record_as_user))
+        self._send_next()
         return True
 
     # ---- 内部请求调度 ----
-    def _dispatch(self, text: str, record_as_user: bool = True):
+    def _send_next(self):
+        if self._active_chat is not None or not self._queue:
+            return
         base_url = self._config.get("api_base_url", "").strip().rstrip("/")
         api_key = self._config.get("api_key", "").strip()
         model = self._config.get("api_model", "").strip()
         if not base_url or not model:
+            self._queue.clear()
             self.error_occurred.emit("……API 地址或模型名还没填呢，去设置里填一下吧。")
             return
 
+        text, record_as_user = self._queue.popleft()
         system_prompt = build_system_prompt(self._persona, self._memory)
 
         # 组装上下文消息（过滤掉本地扩展字段，仅保留 role 与 content）
@@ -325,7 +367,9 @@ class DirectAIClient(QObject):
             "messages": messages,
         }
         reply = self._post_chat(base_url, api_key, payload)
-        reply.finished.connect(lambda: self._on_finished(reply, text, record_as_user))
+        self._active_chat = reply
+        generation = self._memory_generation
+        reply.finished.connect(lambda: self._finish_chat(reply, text, record_as_user, generation))
 
     def _post_chat(self, base_url: str, api_key: str, payload: dict) -> QNetworkReply:
         url = QUrl(f"{base_url}/chat/completions")
@@ -335,22 +379,36 @@ class DirectAIClient(QObject):
             req.setRawHeader(b"Authorization", f"Bearer {api_key}".encode("utf-8"))
         body = json.dumps(payload).encode("utf-8")
         reply = self._manager.post(req, body)
+        deadline = QTimer(reply)
+        deadline.setSingleShot(True)
+        deadline.timeout.connect(reply.abort)
+        reply.finished.connect(deadline.stop)
+        deadline.start(CHAT_TIMEOUT_MS)
         self._pending_replies.append(reply)
         return reply
 
-    def _on_finished(self, reply: QNetworkReply, sent_text: str, record_as_user: bool):
-        if reply in self._pending_replies:
-            self._pending_replies.remove(reply)
+    def _finish_chat(self, reply: QNetworkReply, text: str, record_as_user: bool, generation: int):
+        self._pending_replies.remove(reply)
+        reply.deleteLater()
+        if reply is not self._active_chat:
+            return
+        try:
+            self._on_finished(reply, text, record_as_user, generation)
+        finally:
+            self._active_chat = None
+            self._send_next()
 
+    def _on_finished(self, reply: QNetworkReply, sent_text: str, record_as_user: bool, generation: int):
+        if reply.error() == QNetworkReply.OperationCanceledError:
+            self.error_occurred.emit("……等了 60 秒还没收到回复，请稍后再试。")
+            return
         if reply.error() != QNetworkReply.NoError:
             status = reply.attribute(QNetworkRequest.HttpStatusCodeAttribute)
             detail = reply.errorString()
-            reply.deleteLater()
             self.error_occurred.emit(f"……请求失败了（{status or ''} {detail}）。")
             return
 
         raw = bytes(reply.readAll()).decode("utf-8", errors="replace")
-        reply.deleteLater()
         try:
             data = json.loads(raw)
             content = (data["choices"][0]["message"].get("content") or "").strip()
@@ -368,21 +426,28 @@ class DirectAIClient(QObject):
         if len(self._history) > MAX_PERSISTED_HISTORY:
             self._history = self._history[-MAX_PERSISTED_HISTORY:]
 
-        self.reply_received.emit(content)
+        self.reply_received.emit(content, sent_text if record_as_user else "")
 
         # 1. 触发自主选动作
+        self._motion_reply = None
         if content and self._available_actions and self._config.get("ai_motion_picking", False):
             self._pick_motion(content)
 
         # 2. 触发记忆自动提取（若开启且是真实用户发言）
-        if record_as_user and content and self._config.get("auto_memory", True):
-            self._extract_memory(sent_text, content)
+        if (record_as_user and content and len(sent_text.strip()) > 2
+                and generation == self._memory_generation and self._config.get("auto_memory", True)):
+            self._memory_batch.append(f"用户：{sent_text.strip()}\n角色：{content}")
+            if len(self._memory_batch) >= MEMORY_BATCH_SIZE:
+                self._extract_memory()
+            elif not self._memory_timer.isActive():
+                self._memory_timer.start(MEMORY_DELAY_MS)
 
     # ---- 长期记忆自动提炼 ----
-    def _extract_memory(self, sent_text: str, reply_text: str):
-        # 极短词（如“好”、“嗯”、“1”）无需提炼
-        clean_user = sent_text.strip()
-        if len(clean_user) <= 2:
+    def _extract_memory(self):
+        self._memory_timer.stop()
+        conversation = "\n\n".join(self._memory_batch)
+        self._memory_batch.clear()
+        if not conversation or not self._config.get("auto_memory", True):
             return
 
         base_url = (self._config.get("motion_api_base_url", "").strip()
@@ -401,7 +466,7 @@ class DirectAIClient(QObject):
             "你是一个记忆提炼助手。请分析以下用户与桌宠角色的简短对话，提炼出关于用户的新的重要个人信息/事实"
             "（例如：称呼/名字、喜好、作息习惯、现实生活状态、重要日程、情绪困扰等）。\n\n"
             f"已记录的事实：\n{existing_str}\n\n"
-            f"当前对话：\n用户：{clean_user}\n角色：{reply_text}\n\n"
+            f"当前对话：\n{conversation}\n\n"
             "任务要求：\n"
             "1. 仅提炼用户主动透露的关于用户自身的新信息，忽略日常问候、角色的台词或泛泛闲聊；\n"
             "2. 若有新事实，输出为一个纯 JSON 字符串数组，例如：[\"喜欢吃抹茶冰淇淋\", \"下周要参加考试\"]，每条事实不超过20字，必须准确、客观、简短；\n"
@@ -415,13 +480,14 @@ class DirectAIClient(QObject):
             "max_tokens": 150,
         }
         reply = self._post_chat(base_url, api_key, payload)
-        reply.finished.connect(lambda: self._on_memory_extracted(reply))
+        generation = self._memory_generation
+        reply.finished.connect(lambda: self._on_memory_extracted(reply, generation))
 
-    def _on_memory_extracted(self, reply: QNetworkReply):
+    def _on_memory_extracted(self, reply: QNetworkReply, generation: int):
         if reply in self._pending_replies:
             self._pending_replies.remove(reply)
 
-        if reply.error() != QNetworkReply.NoError:
+        if generation != self._memory_generation or reply.error() != QNetworkReply.NoError:
             reply.deleteLater()
             return
 
@@ -500,12 +566,17 @@ class DirectAIClient(QObject):
             "max_tokens": 60,
         }
         reply = self._post_chat(base_url, api_key, payload)
+        self._motion_reply = reply
         reply.finished.connect(lambda: self._on_motion_picked(reply))
 
     def _on_motion_picked(self, reply: QNetworkReply):
         if reply in self._pending_replies:
             self._pending_replies.remove(reply)
 
+        if reply is not self._motion_reply:
+            reply.deleteLater()
+            return
+        self._motion_reply = None
         if reply.error() != QNetworkReply.NoError:
             print(f"[DirectAIClient] motion pick failed: {reply.errorString()}")
             reply.deleteLater()

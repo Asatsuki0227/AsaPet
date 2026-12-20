@@ -47,6 +47,10 @@ class PetRenderer(QObject):
     """
     natural_size_changed = Signal()
     tray_icon_changed = Signal()
+    actions_ready = Signal()
+
+    def prepare_hit_test(self) -> None:
+        pass
 
     def widget(self) -> QWidget:
         raise NotImplementedError
@@ -455,15 +459,25 @@ class Live2DGLWidget(QOpenGLWidget if LIVE2D_AVAILABLE else QWidget):
         self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         self.setAutoFillBackground(False)
         self._timer = QTimer(self)
-        self._timer.setInterval(16)
+        self._timer.setInterval(34)
         self._timer.timeout.connect(self.update)
         self._alpha_cache: Optional[QImage] = None
-        self._alpha_timer = QTimer(self)
-        self._alpha_timer.setInterval(50)  # 50ms ~20fps，减少动作过渡期间穿透判定的误差窗口
-        self._alpha_timer.timeout.connect(self._refresh_alpha_cache)
+        self._alpha_timestamp = 0.0
 
-    def _refresh_alpha_cache(self) -> None:
-        if self._model is None:
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._model is not None:
+            self._timer.start()
+
+    def hideEvent(self, event):
+        self.cleanup()
+        super().hideEvent(event)
+
+    def prepare_hit_test(self) -> None:
+        if self._model is None or not self.isVisible():
+            return
+        now = time.monotonic()
+        if self._alpha_cache is not None and now - self._alpha_timestamp < 0.05:
             return
         try:
             img = self.grabFramebuffer()
@@ -471,6 +485,7 @@ class Live2DGLWidget(QOpenGLWidget if LIVE2D_AVAILABLE else QWidget):
             # alpha_at 查询时再做坐标换算，不在这里 scale 回逻辑尺寸——
             # scale+SmoothTransformation 会模糊 alpha 边缘，使判定出现宽约数像素的误差带。
             self._alpha_cache = img
+            self._alpha_timestamp = now
         except Exception as e:
             print(f"[Live2D] alpha cache refresh failed: {e}")
 
@@ -528,7 +543,8 @@ class Live2DGLWidget(QOpenGLWidget if LIVE2D_AVAILABLE else QWidget):
             self._model.StartMotion(group, 0, priority)
             if priority > _live2d.MotionPriority.IDLE:
                 self._action_in_progress = True
-                self._action_start_time = time.time()
+                self._action_start_time = time.monotonic()
+                self._timer.setInterval(16)
         except Exception as e:
             print(f"[Live2D] StartMotion({group}) failed: {e}")
 
@@ -564,11 +580,11 @@ class Live2DGLWidget(QOpenGLWidget if LIVE2D_AVAILABLE else QWidget):
             self._model.LoadModelJson(self._model_path)
             self._model.SetAutoBlinkEnable(True)
             self._model.SetAutoBreathEnable(True)
+            aspect = 0.0
             try:
                 cw, ch = self._model.GetCanvasSize()
                 if ch > 0:
                     aspect = float(cw) / float(ch)
-                    self.model_ready.emit(aspect)
             except Exception:
                 pass
             try:
@@ -608,16 +624,18 @@ class Live2DGLWidget(QOpenGLWidget if LIVE2D_AVAILABLE else QWidget):
         except Exception as e:
             print(f"[Live2D] load model failed: {e}")
             self._model = None
-        self._timer.start()
-        self._alpha_timer.start()
         if self._model is not None:
+            self.model_ready.emit(aspect)
             self._model.Resize(self.width(), self.height())
+            if self.isVisible():
+                self._timer.start()
             # GL 就绪前设过的固定表情，这时候才能真正应用
             if self._pending_face:
                 pending, self._pending_face = self._pending_face, None
                 self.set_fixed_face(pending)
 
     def resizeGL(self, w: int, h: int):
+        self._alpha_cache = None
         if self._model is not None:
             try:
                 self._model.Resize(w, h)
@@ -631,10 +649,10 @@ class Live2DGLWidget(QOpenGLWidget if LIVE2D_AVAILABLE else QWidget):
                 self._model.Update()
 
                 # 动作播完（或超时4.0秒兜底）自动平滑回归自然放松站姿，手臂自然放下
-                if getattr(self, "_action_in_progress", False):
-                    now = time.time()
-                    if self._model.IsMotionFinished() or (now - getattr(self, "_action_start_time", 0) > 4.0):
+                if self._action_in_progress:
+                    if self._model.IsMotionFinished() or time.monotonic() - self._action_start_time > 4.0:
                         self._action_in_progress = False
+                        self._timer.setInterval(34)
                         self._return_to_rest_pose()
 
                 # Update() 刚把当前 motion 的曲线写进参数，这里覆盖掉脸部那几十个，
@@ -648,7 +666,7 @@ class Live2DGLWidget(QOpenGLWidget if LIVE2D_AVAILABLE else QWidget):
 
     def cleanup(self):
         self._timer.stop()
-        self._alpha_timer.stop()
+        self._alpha_cache = None
 
 
 class Live2DRenderer(PetRenderer):
@@ -677,6 +695,7 @@ class Live2DRenderer(PetRenderer):
         self._aspect = 0.75
 
     def _on_model_ready(self, aspect: float):
+        self.actions_ready.emit()
         if aspect > 0 and abs(aspect - self._aspect) > 1e-3:
             self._aspect = aspect
             self.natural_size_changed.emit()
@@ -751,6 +770,9 @@ class Live2DRenderer(PetRenderer):
     def play_action(self, group: str) -> None:
         """AI 主动选中一个动作后调用：直接播放，不经过情绪桶随机。"""
         self._widget.start_motion(group, _live2d.MotionPriority.FORCE)
+
+    def prepare_hit_test(self) -> None:
+        self._widget.prepare_hit_test()
 
     def alpha_at(self, point: QPoint) -> int:
         return self._widget.alpha_at(point)
