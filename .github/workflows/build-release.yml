@@ -27,12 +27,22 @@ jobs:
       - name: Install Dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install pyinstaller live2d-py PySide6
+          python -m pip install -r requirements.txt
+          python -c "import live2d.v3; from PySide6.QtOpenGLWidgets import QOpenGLWidget"
 
       - name: Build Single-File EXE with PyInstaller
         run: |
           python -m PyInstaller --clean AsaPet.spec
+
+      - name: Check Live2D in the packaged executable
+        shell: pwsh
+        timeout-minutes: 2
+        run: |
+          $check = Start-Process -FilePath "dist\AsaPet.exe" -ArgumentList "--check-live2d" -WindowStyle Hidden -Wait -PassThru
+          if ($check.ExitCode -ne 0) {
+            Get-Content "dist\run.log" -ErrorAction SilentlyContinue
+            throw "Packaged Live2D import failed ($($check.ExitCode))"
+          }
 
       - name: Package Release Archive
         id: package

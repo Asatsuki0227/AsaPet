@@ -29,7 +29,9 @@ try:
     import live2d.v3 as _live2d  # noqa: F401
     from PySide6.QtOpenGLWidgets import QOpenGLWidget
     LIVE2D_AVAILABLE = True
-except Exception:
+except Exception as error:
+    LIVE2D_ERROR = f"Live2D 加载失败（{type(error).__name__}: {error}）。请使用完整发布包或按 requirements.txt 安装源码依赖。"
+    print(LIVE2D_ERROR)
     _live2d = None
     QOpenGLWidget = None  # type: ignore
     LIVE2D_AVAILABLE = False
@@ -442,7 +444,7 @@ class Live2DGLWidget(QOpenGLWidget if LIVE2D_AVAILABLE else QWidget):
 
     def __init__(self, model_json_path: str, parent: Optional[QWidget] = None):
         if not LIVE2D_AVAILABLE:
-            raise RuntimeError("live2d-py 未安装，无法使用 Live2D 模式")
+            raise RuntimeError(LIVE2D_ERROR)
         super().__init__(parent)
         self._model_path = model_json_path
         self._model = None
@@ -679,7 +681,7 @@ class Live2DRenderer(PetRenderer):
     def __init__(self, model_json_path: str, parent_widget: QWidget):
         super().__init__()
         if not LIVE2D_AVAILABLE:
-            raise RuntimeError("live2d-py 未安装，请先运行：pip install live2d-py")
+            raise RuntimeError(LIVE2D_ERROR)
         if not os.path.exists(model_json_path):
             raise FileNotFoundError(f"找不到 Live2D 模型: {model_json_path}")
 

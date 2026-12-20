@@ -2,7 +2,7 @@
 ; 用于将 AsaPet 打包为标准的 Windows 安装包 (Setup.exe)
 
 #define MyAppName "AsaPet"
-#define MyAppVersion "1.6.0"
+#define MyAppVersion "1.6.1"
 #define MyAppPublisher "Asatsuki"
 #define MyAppURL "https://github.com/Asatsuki0227/AsaPet"
 #define MyAppExeName "AsaPet.exe"

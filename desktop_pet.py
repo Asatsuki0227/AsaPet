@@ -64,7 +64,7 @@ from app_drawer_dialog import AppDrawerDialog
 
 
 # --------------------------- 配置区 ---------------------------
-VERSION = "1.6.0"
+VERSION = "1.6.1"
 IMAGE_FILE = "1.png"
 OPEN_COMMAND = re.compile(r"^(?:请|帮我|麻烦|麻烦帮我)?(?:打开|启动|运行|开一下|开下)\s*(.+)$")
 DEFAULT_HEIGHT = 260        # 默认宠物高度（像素）
@@ -1849,4 +1849,6 @@ def main():
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--check-live2d"]:
+        sys.exit(0 if LIVE2D_AVAILABLE else 1)
     main()
